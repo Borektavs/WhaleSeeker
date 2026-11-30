@@ -5,17 +5,20 @@ Trvalý Binance WebSocket klient pro zachytávání „whale" transakcí.
 
 • Udržuje trvalé spojení na Binance aggTrade stream (s automatickým
   znovupřipojením při výpadku).
-• Filtruje pouze obchody s objemem ≥ 100 000 USD.
+• Filtruje pouze obchody s objemem ≥ 25 000 USD.
 • Ukládá vyfiltrované transakce do PostgreSQL (tabulka transactions).
+• Publikuje whale eventy do interního WebSocket hubu (ws_hub)
+  pro real-time přeposílání na webové klienty.
 
 Konfigurace (environment proměnné nebo konstanty níže):
     DB_HOST      – hostname PostgreSQL         (výchozí: localhost)
-    DB_PORT      – port PostgreSQL             (výchozí: 5432)
+    DB_PORT      – port PostgreSQL             (výchozí: 5433)
     DB_NAME      – název databáze              (výchozí: whale_db)
     DB_USER      – uživatel                    (výchozí: whale_user)
     DB_PASSWORD  – heslo                       (výchozí: whale_password)
     SYMBOL       – Binance symbol malými písmeny (výchozí: btcusdt)
-    MIN_USD      – minimální objem v USD        (výchozí: 100000)
+    MIN_USD      – minimální objem v USD        (výchozí: 25000)
+    HUB_ENABLED  – zapnout publikaci do WS hubu (výchozí: true)
 
 Spuštění:
     pip install websockets psycopg2-binary
@@ -46,6 +49,7 @@ DB_PASSWORD = os.getenv("DB_PASSWORD", "whale_password")
 
 SYMBOL      = os.getenv("SYMBOL",  "btcusdt")           # malá písmena pro WS URL
 MIN_USD     = float(os.getenv("MIN_USD", "25000"))       # filtr: ≥ 25 000 USD
+HUB_ENABLED = os.getenv("HUB_ENABLED", "true").lower() in ("1", "true", "yes")
 
 RECONNECT_DELAY_S   = 5      # základní čekání před znovupřipojením (seconds)
 RECONNECT_MAX_DELAY = 60     # maximální čekání
@@ -63,6 +67,18 @@ logging.basicConfig(
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 log = logging.getLogger("ingestion")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# WebSocket hub (volitelný – pro real-time přeposílání na klienty)
+# ──────────────────────────────────────────────────────────────────────────────
+_hub = None
+if HUB_ENABLED:
+    try:
+        from ws_hub import hub as _hub
+        log.info("WebSocket hub povolen – whale eventy budou publikovány klientům.")
+    except ImportError:
+        log.warning("ws_hub modul nenalezen – hub vypnut.")
+        _hub = None
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Databázová vrstva
@@ -216,6 +232,22 @@ async def listen(stop_event: asyncio.Event) -> None:
                         "🐋 WHALE %s  %.2f USD  price=%.2f  qty=%.6f  trade_id=%s",
                         side_label, volume, price, quantity, msg["a"],
                     )
+
+                    # ── Publikace do WebSocket hubu ───────────────────────
+                    if _hub is not None:
+                        event_time = datetime.fromtimestamp(msg["E"] / 1000, tz=timezone.utc)
+                        trade_time = datetime.fromtimestamp(msg["T"] / 1000, tz=timezone.utc)
+                        await _hub.publish({
+                            "type":       "whale_trade",
+                            "symbol":     SYMBOL.upper(),
+                            "trade_id":   msg["a"],
+                            "price":      price,
+                            "quantity":   quantity,
+                            "volume_usd": volume,
+                            "side":       "S" if msg["m"] else "B",
+                            "event_time": event_time.isoformat(),
+                            "trade_time": trade_time.isoformat(),
+                        })
 
                     # ── Uložení do DB ─────────────────────────────────────
                     # Pokud DB spojení vypadlo, pokus o obnovu
